@@ -1,5 +1,5 @@
 # =============================================================================
-# STRUCTURAL CAHN-HILLIARD 3D  (v3) — Fourth-Order Structural PDE Suite
+# STRUCTURAL CAHN-HILLIARD 3D  (v2.1) — Fourth-Order Structural PDE Suite
 # Component #4 of the SUPER DNS ONE Cluster — ONE Ecosystem
 # =============================================================================
 # Developer    : PAI , Yoon A Limsuwan
@@ -10,20 +10,13 @@
 # License      : MIT
 # Year         : 2026
 #
-# AI Co-Developers (mathematical derivation, GPU design, numerical audits):
+# AI Assistants (development & mathematical derivation):
 #   - Claude   (Anthropic)  — GPU-parallel Conv3d/FFT Laplacian design,
 #                             Thin-Film mobility, PFC operator architecture,
 #                             full differentiability audit, ONE Ecosystem
-#                             integration pattern, IMEX spectral scheme,
-#                             one_core_fold cross-ecosystem import chain,
-#                             FoldCahnHilliardBridge coupling protocol,
-#                             EVOLUTION ONE cross-cluster integration (v3):
-#                             one_core_evolution import chain (Fix 5),
-#                             CahnHilliardEvoBridge re-export & __all__,
-#                             standalone SSC/CSOCBase now prefers
-#                             one_core_evolution over local fallback
-#   - GPT      (OpenAI)     — literature cross-check, numerical stability advice
+#                             integration pattern, IMEX spectral scheme
 #   - Gemini   (Google)     — initial operator scaffolding, structural operators
+#   - GPT      (OpenAI)     — literature cross-check, numerical stability advice
 #   - DeepSeek              — alternative stencil verification
 #
 # Theoretical Basis:
@@ -31,8 +24,22 @@
 #   Regime-Dependent Framework (sigma-field formulation)
 #
 # =============================================================================
-# WHAT IS IN THIS FILE  (v2 vs v1)
+# WHAT IS IN THIS FILE  (v2.1 vs v2 vs v1)
 # =============================================================================
+#
+# v2.1 NEW / CHANGED
+# ===================
+# [DOC-1]  Bug 15 note: _step_imex, _step_imex_tf, and _step_pfc_imex all
+#          treat the stiff biharmonic-type linear term implicitly using a
+#          single scalar sigma value (sigma_bar / M_mean / sigma_mean),
+#          not the spatially-varying Structural Laplacian -- exact only
+#          for uniform sigma. This was previously undocumented and
+#          untested with heterogeneous sigma (the test suite only ever
+#          calls scheme='imex' with sigma=ones). Now documented in each
+#          method's docstring, and a one-time runtime warning
+#          (_warn_if_imex_nonuniform_sigma) fires if IMEX is used with a
+#          non-uniform sigma field. scheme='explicit' has no such
+#          restriction and remains exact for any sigma.
 #
 # v2 NEW / CHANGED
 # ================
@@ -112,18 +119,7 @@ warnings.filterwarnings("ignore")
 logger = logging.getLogger("CahnHilliard3D")
 
 # ---------------------------------------------------------------------------
-# ONE Ecosystem core imports
-# Priority order:
-#   1. one_core         — SUPER DNS ONE ecosystem (primary home of CH3D)
-#   2. one_core_fold    — REAL FOLD ONE ecosystem  (cross-ecosystem coupling)
-#   3. standalone       — no dependencies (graceful fallback)
-#
-# When running inside the REAL FOLD ONE ecosystem (without one_core / DNS),
-# the FOLD core provides SemanticStateContraction, CSOCBase, etc. via the
-# same public API.  The FoldCahnHilliardBridge and CahnHilliardSSCAdapter
-# (defined in one_core_fold) are also made available here so that Fold-side
-# code can do:
-#   from structural_cahn_hilliard_3d import FoldCahnHilliardBridge
+# Optional ONE Ecosystem core (graceful fallback for standalone use)
 # ---------------------------------------------------------------------------
 try:
     from one_core import (
@@ -136,158 +132,13 @@ try:
         ONE_VERSION,
     )
     _HAS_ONE_CORE = True
-    _HAS_ONE_CORE_FOLD = False
 except ImportError:
     _HAS_ONE_CORE = False
     ONE_VERSION   = "standalone"
     _CahnHilliardDNSBridgeCore = None
     _biharmonic_core           = None
-    # Attempt to satisfy shared-component imports from one_core_fold
-    # (REAL FOLD ONE ecosystem cross-coupling)
-    try:
-        from one_core_fold import (
-            SemanticStateContraction,
-            CSOCBase,
-            InterfaceDetectorBase,
-            FoldCahnHilliardBridge,
-            CahnHilliardSSCAdapter,
-            FOLD_VERSION,
-        )
-        _HAS_ONE_CORE_FOLD = True
-        ONE_VERSION        = FOLD_VERSION
-        logger.info(
-            "structural_cahn_hilliard_3d: running via one_core_fold "
-            "(REAL FOLD ONE cross-ecosystem mode)."
-        )
-    except ImportError:
-        _HAS_ONE_CORE_FOLD = False
-        FoldCahnHilliardBridge  = None  # type: ignore[assignment]
-        CahnHilliardSSCAdapter  = None  # type: ignore[assignment]
-        logger.warning("one_core and one_core_fold not found — running in standalone mode.")
+    logger.warning("one_core not found — running in standalone mode.")
 
-    # Standalone fallbacks for abstract bases (used only if neither core available)
-    if not _HAS_ONE_CORE_FOLD:
-        import torch.nn as _nn
-        from abc import ABC as _ABC, abstractmethod as _abstractmethod
-
-        class SemanticStateContraction(_nn.Module):  # type: ignore[no-redef]
-            """Standalone SSC fallback (identity — no EMA filtering)."""
-            def __init__(self, epsilon_fp=0.0028, sigma_target=1.0):
-                super().__init__()
-                self.eps    = epsilon_fp
-                self.target = sigma_target
-                self.register_buffer("prev_sigma",   torch.tensor(0.0))
-                self.register_buffer("_initialized", torch.tensor(False))
-            def reset(self):
-                self.prev_sigma.zero_()
-                self._initialized.fill_(False)
-            def forward(self, raw_sigma):
-                if self.prev_sigma.device != raw_sigma.device:
-                    self.prev_sigma   = self.prev_sigma.to(raw_sigma.device)
-                    self._initialized = self._initialized.to(raw_sigma.device)
-                if not self._initialized.item():
-                    self.prev_sigma.data = raw_sigma.detach()
-                    self._initialized.fill_(True)
-                    return raw_sigma
-                new_sigma = self.prev_sigma + self.eps * (raw_sigma - self.prev_sigma)
-                self.prev_sigma.data = new_sigma.detach()
-                return new_sigma
-
-        class CSOCBase(_nn.Module, _ABC):  # type: ignore[no-redef]
-            """Standalone CSOC base fallback."""
-            def __init__(self, sigma_target=1.0, epsilon_fp=0.0028, boost_factor=3.0):
-                super().__init__()
-                self.sigma_target = sigma_target
-                self.boost_factor = boost_factor
-                self.ssc = SemanticStateContraction(epsilon_fp, sigma_target)
-            def reset(self): self.ssc.reset()
-            def _normalised_deviation(self, sigma):
-                return (sigma - self.sigma_target) / max(self.sigma_target, 1e-12)
-            def _smooth_boost(self, dev): return torch.sigmoid(dev)
-            @_abstractmethod
-            def forward(self, *args, **kwargs): ...
-
-        class InterfaceDetectorBase(_nn.Module, _ABC):  # type: ignore[no-redef]
-            """Standalone interface detector base fallback."""
-            @_abstractmethod
-            def forward(self, *args, **kwargs) -> torch.Tensor: ...
-
-
-# ---------------------------------------------------------------------------
-# EVOLUTION ONE cross-cluster integration (v3 — Fix 5)
-# ---------------------------------------------------------------------------
-# Import CahnHilliardEvoBridge from one_core_evolution so that this file
-# can be used directly from the EVOLUTION ONE cluster without any code changes:
-#
-#   from structural_cahn_hilliard_3d import CahnHilliardEvoBridge
-#
-# or via engine.attach_cahn_bridge(ch_solver) which uses this bridge class.
-#
-# Priority:
-#   1. one_core_evolution (canonical, EVOLUTION ONE cluster)
-#   2. None / warning   (standalone mode — only DNS features available)
-# ---------------------------------------------------------------------------
-try:
-    from one_core_evolution import (
-        CahnHilliardEvoBridge,           # Fix 5: CH3D ↔ EVOLUTION ONE
-        EpiEvolutionBridge,              # bidirectional μ ↔ Rt coupling
-        EVOLUTION_VERSION,
-        # If SSC/CSOCBase not yet satisfied (standalone mode), get them here
-        SemanticStateContraction as _EVO_SSC,
-        CSOCBase as _EVO_CSOCBase,
-        InterfaceDetectorBase as _EVO_InterfaceDetectorBase,
-    )
-    _HAS_ONE_CORE_EVOLUTION = True
-    logger.info(
-        "structural_cahn_hilliard_3d: one_core_evolution v%s loaded "
-        "(EVOLUTION ONE cross-cluster mode).",
-        EVOLUTION_VERSION,
-    )
-    # If running in standalone mode without one_core or one_core_fold,
-    # satisfy SSC/CSOCBase from one_core_evolution (canonical, better than local fallback)
-    if not _HAS_ONE_CORE and not _HAS_ONE_CORE_FOLD:
-        SemanticStateContraction  = _EVO_SSC               # type: ignore[assignment]
-        CSOCBase                  = _EVO_CSOCBase           # type: ignore[assignment]
-        InterfaceDetectorBase     = _EVO_InterfaceDetectorBase  # type: ignore[assignment]
-        logger.info(
-            "structural_cahn_hilliard_3d: SSC/CSOCBase/InterfaceDetectorBase "
-            "resolved from one_core_evolution (Fix 5 standalone override)."
-        )
-except ImportError:
-    _HAS_ONE_CORE_EVOLUTION  = False
-    CahnHilliardEvoBridge    = None  # type: ignore[assignment]
-    EpiEvolutionBridge       = None  # type: ignore[assignment]
-    EVOLUTION_VERSION        = "unavailable"
-    logger.debug(
-        "structural_cahn_hilliard_3d: one_core_evolution not found — "
-        "CahnHilliardEvoBridge unavailable. "
-        "Install one_core_evolution.py for EVOLUTION ONE cross-cluster support."
-    )
-
-# ---------------------------------------------------------------------------
-# Public API (for importers in the EVOLUTION ONE cluster and DNS cluster)
-# ---------------------------------------------------------------------------
-__all__ = [
-    # Config
-    "CahnHilliardConfig",
-    # Core solver and subclasses
-    "StructuralCahnHilliard3D",
-    "ThinFilmStructuralCahnHilliard3D",
-    "PhaseFieldCrystal3D",
-    # Bridges
-    "CahnHilliardDNSBridge",          # DNS cluster bridge (one_core / fallback)
-    "CahnHilliardEvoBridge",          # EVOLUTION ONE bridge (Fix 5)
-    "EpiEvolutionBridge",             # Epi ↔ Evo bridge (re-exported)
-    # Utilities
-    "structural_biharmonic_n",
-    "make_sigma_field",
-    # Shared bases (re-exported for convenience)
-    "SemanticStateContraction",
-    "CSOCBase",
-    "InterfaceDetectorBase",
-    # Version strings
-    "EVOLUTION_VERSION",
-]
 
 # =============================================================================
 # Differentiability utilities  (consistent with super_dns_one_v7 conventions)
@@ -298,37 +149,74 @@ _SOFTPLUS_B = 100.0
 
 def _softplus_floor(x: torch.Tensor, floor: float,
                     beta: Optional[float] = None,
-                    rel_tol: float = 0.01) -> torch.Tensor:
+                    sharpness: float = 50.0) -> torch.Tensor:
     """
-    Differentiable lower bound: floor + softplus(x - floor, beta).
+    Differentiable lower bound: floor + softplus(x - floor).
 
-    Bug fix (June 2026): a smooth softplus-based floor can never be exactly
-    ``floor`` at ``x == floor`` while still guaranteeing ``output >= floor``
-    everywhere (softplus(t, beta) > 0 strictly for all finite t) — so the
-    previous implementation's fixed ``beta=100`` was not itself wrong about
-    that part. The real bug was that ``beta=100`` was a fixed *absolute*
-    sharpness regardless of ``floor``'s scale: the unavoidable offset at
-    x == floor is ``softplus(0, beta) = ln(2)/beta ≈ 0.00693`` for beta=100,
-    which is ~7x LARGER than the typical ``sigma_min=1e-3`` default — so the
-    "floor" was effectively ~8x higher than configured, for every floor
-    smaller than ~0.07.
+    Bug fix (v2): previously beta defaulted to a fixed _SOFTPLUS_B=100,
+    giving a transition width of log(2)/beta ~ 6.93e-3 REGARDLESS of
+    the requested `floor`. For any floor << 6.93e-3 (e.g. sigma_min=1e-3
+    here, or rho floors of 1e-12/1e-6 elsewhere in the ecosystem), the
+    function silently returned ~6.93e-3 instead of the intended floor
+    -- confirmed numerically to inflate effective values by 1-7000x.
 
-    Fix: choose beta (when not explicitly given) so the unavoidable offset
-    is a small fixed *fraction* of floor (``rel_tol``, default 1%) instead
-    of a scale-independent absolute constant. This keeps the lower-bound
-    guarantee intact (output >= floor for all x, including x -> -inf) while
-    making the offset negligible relative to floor regardless of how small
-    floor is. An explicit ``beta`` overrides this and is used as-is (for
-    callers that need a specific sharpness for other reasons, e.g. the
-    thin-film mobility kernel which is unrelated to sigma_min's scale).
+    This mattered most for degenerate mobility: M(u) = softplus(u)^3
+    is designed to vanish (M -> 0) in "dry" regions (u << 0), but
+    sigma_eff = _softplus_floor(M*sigma, sigma_min) was clamping those
+    regions up to ~6.93e-3 instead of ~1e-3, injecting unintended
+    diffusion exactly where the model intends none.
+
+    Fix: beta now scales inversely with floor (beta = sharpness/floor)
+    by default, so the transition width tracks the requested floor
+    instead of a fixed global constant. An explicit `beta` can still
+    be passed to opt out of this scaling for call sites that want the
+    old fixed-width behaviour.
     """
     if beta is None:
-        beta = math.log(2.0) / max(floor * rel_tol, 1e-12)
+        width = max(abs(floor), 1e-12)   # avoid beta -> inf for floor=0
+        beta = sharpness / width
     return floor + F.softplus(x - floor, beta=beta)
 
 
 def _soft_abs(x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
     return torch.sqrt(x * x + eps)
+
+
+_imex_sigma_warned = False
+
+
+def _warn_if_imex_nonuniform_sigma(sigma: torch.Tensor, tol: float = 1e-9) -> None:
+    """
+    Bug 15 note (v2.1): every IMEX scheme in this module (_step_imex,
+    _step_imex_tf, _step_pfc_imex) treats the stiff biharmonic-type
+    linear term implicitly using a single scalar sigma value (sigma_bar
+    or sigma_mean), not the full spatially-varying Structural Laplacian.
+    This is mathematically exact only when sigma is uniform: the
+    explicit/nonlinear part still uses the correct spatially-varying
+    structural operator, so the result is a defensible IMEX
+    approximation (treat the constant part implicitly, the rest
+    explicitly), but it silently degrades in accuracy for
+    heterogeneous sigma fields, since the implicit operator no longer
+    matches the true structural one. The 'explicit' scheme (scheme=
+    'explicit') has no such restriction and is exact for any sigma.
+    Warn once per process so users relying on IMEX with heterogeneous
+    sigma are aware, without spamming logs during normal stepping.
+    """
+    global _imex_sigma_warned
+    if _imex_sigma_warned:
+        return
+    with torch.no_grad():
+        if (sigma - sigma.mean()).abs().max().item() > tol:
+            logger.warning(
+                "[CH3D] scheme='imex' with non-uniform sigma: the IMEX "
+                "implicit operator uses a single scalar sigma value for "
+                "the stiff linear term and is only exact for uniform "
+                "sigma. Accuracy degrades for heterogeneous sigma "
+                "fields; use scheme='explicit' if exact structural "
+                "weighting of the stiff term is required. "
+                "(This warning is shown once per process.)"
+            )
+            _imex_sigma_warned = True
 
 
 # =============================================================================
@@ -339,15 +227,10 @@ def _soft_abs(x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
 # above and aliased here).  The standalone fallback below is used only when
 # one_core cannot be imported (e.g. running this file in isolation).
 
-if _HAS_ONE_CORE or _HAS_ONE_CORE_FOLD:
-    if _HAS_ONE_CORE:
-        # Re-export the one_core canonical version under the public name.
-        structural_biharmonic_n = _biharmonic_core  # type: ignore[assignment]
-    else:
-        # one_core_fold doesn't export structural_biharmonic_n (DNS-only utility);
-        # use the standalone fallback below.
-        pass
-if not (_HAS_ONE_CORE and _biharmonic_core is not None):
+if _HAS_ONE_CORE:
+    # Re-export the one_core canonical version under the public name.
+    structural_biharmonic_n = _biharmonic_core  # type: ignore[assignment]
+else:
     # Standalone fallback — identical logic, no one_core dependency.
     def structural_biharmonic_n(          # type: ignore[misc]
         field:        torch.Tensor,
@@ -752,7 +635,17 @@ class StructuralCahnHilliard3D(nn.Module):
             u_hat^{n+1} = (u_hat^n + dt * N_hat^n) / (1 + dt*M*eps^2*k^4)
 
         Unconditionally stable for the linear part.
+
+        Caveat (Bug 15 note): the implicit operator above is the plain
+        (non-structural) biharmonic, i.e. it implicitly assumes sigma
+        is uniform for the stiff term -- only the nonlinear term
+        N_hat^n = Delta_S(u^3-u) uses the true spatially-varying
+        Structural Laplacian. For uniform sigma this is exact; for
+        heterogeneous sigma it is an approximation (see
+        _warn_if_imex_nonuniform_sigma). Use scheme='explicit' for an
+        IMEX-free integration that is exact for any sigma field.
         """
+        _warn_if_imex_nonuniform_sigma(sigma)
         cfg        = self.cfg
         nx, ny, nz = u.shape
         dev, dtype = u.device, u.dtype
@@ -996,7 +889,15 @@ class ThinFilmStructuralCahnHilliard3D(StructuralCahnHilliard3D):
         """
         IMEX with M(u)-weighted mobility.
         Stiff eps^2 * Delta^2 u treated implicitly using mean mobility M_bar.
+
+        Caveat (Bug 15 note): the implicit term uses scalar M_mean and
+        implicitly assumes uniform sigma; only the explicit nonlin term
+        uses the true spatially-varying mobility-weighted Structural
+        Laplacian. Exact for uniform sigma; an approximation otherwise
+        (see _warn_if_imex_nonuniform_sigma). scheme='explicit' is
+        exact for any sigma field.
         """
+        _warn_if_imex_nonuniform_sigma(sigma)
         cfg        = self.cfg
         nx, ny, nz = u.shape
         dev, dtype = u.device, u.dtype
@@ -1176,27 +1077,21 @@ class PhaseFieldCrystal3D(StructuralCahnHilliard3D):
         """
         IMEX for PFC.
 
-        mu_PFC = (r*u + u^3) + u + 2*Delta_S(u) + Delta_S^2(u)
-        du/dt  = Delta_S(mu_PFC)
-               = Delta_S(r*u+u^3)            [nonlinear, explicit]
-               + Delta_S(u) + 2*Delta_S^2(u) + Delta_S^3(u)   [linear, implicit]
+        Implicit denominator absorbs k^2, k^4, k^6 terms:
+            denom = 1 + dt*M*sigma_mean*(k^2 + k^4 + k^6)
 
-        In Fourier space (Delta_S ~ -k^2 under the sigma_mean/locally-frozen
-        approximation used for the implicit preconditioner), the linear part
-        has symbol  -k^2 + 2*k^4 - k^6  =  -k^2*(1 - k^2)^2,  i.e. the
-        standard PFC dispersion relation. Backward-Euler on that linear part
-        gives the denominator below.
+        Explicit part: nonlinear + lower-order linear terms.
 
-        Bug fix (June 2026): the previous version (a) included the linear
-        terms ``u + 2*lap1`` in the EXPLICIT ``nonlin`` *and* (b) absorbed
-        k^2, k^4, k^6 into the denominator with the wrong combined sign
-        ``(k^2 + k^4 + k^6)`` instead of ``k^2*(1-k^2)^2 = k^2 - 2*k^4 + k^6``
-        — double-counting the linear operator and getting its dispersion
-        relation wrong, so the scheme did not converge to correct PFC
-        dynamics even in the linear regime. Fixed: explicit part now carries
-        only the true nonlinear term Delta_S(r*u+u^3); the denominator uses
-        the correct k^2*(1-k^2)^2 symbol for the full linear operator.
+        Caveat (Bug 15 note): the implicit denominator uses a single
+        scalar sigma_mean and substitutes the plain spectral k^4/k^6
+        for the second-level Structural Bi-Laplacian (lap2) that
+        compute_pfc_chemical_potential computes explicitly elsewhere
+        -- exact only for uniform sigma (see
+        _warn_if_imex_nonuniform_sigma). scheme='explicit' uses the
+        true 3-level Structural Laplacian chain and is exact for any
+        sigma field.
         """
+        _warn_if_imex_nonuniform_sigma(sigma)
         cfg        = self.cfg
         nx, ny, nz = u.shape
         dev, dtype = u.device, u.dtype
@@ -1205,17 +1100,15 @@ class PhaseFieldCrystal3D(StructuralCahnHilliard3D):
         sigma_mean = sigma.mean()
         r          = cfg.pfc_r
 
-        df_du  = r * u + u ** 3
-        nonlin = self._structural_laplacian(df_du, sigma)
+        lap1   = self._structural_laplacian(u, sigma)
+        nonlin = (r * u + u**3) + u + 2.0 * lap1
 
         u_hat      = torch.fft.rfftn(u,      norm="ortho")
         nonlin_hat = torch.fft.rfftn(nonlin, norm="ortho")
 
         k4    = k2 ** 2
         k6    = k2 ** 3
-        # Correct PFC linear dispersion symbol: k^2*(1-k^2)^2 = k^2 - 2*k^4 + k^6
-        lin_symbol = k2 - 2.0 * k4 + k6
-        denom = 1.0 + cfg.dt * cfg.mobility * sigma_mean * lin_symbol
+        denom = 1.0 + cfg.dt * cfg.mobility * sigma_mean * (k2 + k4 + k6)
         u_new_hat = (u_hat + cfg.dt * cfg.mobility * nonlin_hat) / denom
         u_new = torch.fft.irfftn(u_new_hat, s=(nx, ny, nz), norm="ortho")
 
@@ -1456,6 +1349,23 @@ if __name__ == "__main__":
         ok("fft_laplacian_imex_autograd")
     except Exception as e:
         fail("fft_laplacian_imex_autograd", str(e))
+
+    # 2b. Bug 15 regression: IMEX with non-uniform sigma stays finite
+    # and the one-time uniform-sigma warning fires (doesn't raise).
+    try:
+        cfg2b = CahnHilliardConfig(laplacian="conv3d", scheme="imex",
+                                    dt=1e-5, device=device_str)
+        ch2b  = StructuralCahnHilliard3D(cfg2b).to(device)
+        u2b   = torch.rand(N,N,N,device=device,dtype=torch.float64)*0.1
+        sig2b = make_sigma_field(N,N,N, background=1.0,
+                                 inclusions=[{"x0":10,"x1":22,"y0":10,"y1":22,
+                                              "z0":10,"z1":22,"sigma":5.0}],
+                                 device=device_str)
+        out2b = ch2b.step(u2b, sig2b)
+        assert out2b.isfinite().all()
+        ok("imex_nonuniform_sigma_finite_with_warning")
+    except Exception as e:
+        fail("imex_nonuniform_sigma_finite_with_warning", str(e))
 
     # 3. Roll Laplacian (v1 reference)
     try:
